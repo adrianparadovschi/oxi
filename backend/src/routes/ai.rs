@@ -572,6 +572,7 @@ mod tests {
             ai_api_url: Some(api_url),
             ai_api_key: None,
             ai_model: Some("test-model".to_string()),
+            sso_shared_secret: None,
         });
 
         let req = ReplySuggestionsRequest {

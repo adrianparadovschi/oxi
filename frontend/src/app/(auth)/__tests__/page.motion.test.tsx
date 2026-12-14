@@ -5,6 +5,8 @@ const { mockUiState } = vi.hoisted(() => ({
   mockUiState: {
     viewMode: "mail" as "mail" | "contacts" | "calendar" | "settings",
     effectiveAnimationMode: "medium" as "rich" | "medium" | "subtle" | "off",
+    setActiveFolder: vi.fn(),
+    selectMessage: vi.fn(),
   },
 }));
 
@@ -117,6 +119,34 @@ describe("Mail page motion transitions", () => {
       expect(screen.getByTestId(`mail-view-static-${view}`)).toBeTruthy();
       expect(screen.queryByTestId(`mail-view-transition-${view}`)).toBeNull();
       unmount();
+    }
+  });
+});
+
+describe("MailPage deep link (?folder=&uid=)", () => {
+  it("opens the requested folder and message on mount", () => {
+    window.history.replaceState({}, "", "/?folder=INBOX.westgate.H5&uid=42");
+    mockUiState.setActiveFolder.mockClear();
+    mockUiState.selectMessage.mockClear();
+    try {
+      render(<MailPage />);
+      expect(mockUiState.setActiveFolder).toHaveBeenCalledWith("INBOX.westgate.H5");
+      expect(mockUiState.selectMessage).toHaveBeenCalledWith(42);
+    } finally {
+      window.history.replaceState({}, "", "/");
+    }
+  });
+
+  it("ignores the query string when no folder is present", () => {
+    window.history.replaceState({}, "", "/?uid=7");
+    mockUiState.setActiveFolder.mockClear();
+    mockUiState.selectMessage.mockClear();
+    try {
+      render(<MailPage />);
+      expect(mockUiState.setActiveFolder).not.toHaveBeenCalled();
+      expect(mockUiState.selectMessage).not.toHaveBeenCalled();
+    } finally {
+      window.history.replaceState({}, "", "/");
     }
   });
 });

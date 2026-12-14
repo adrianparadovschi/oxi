@@ -1,6 +1,7 @@
 use std::sync::Arc;
+use std::time::Instant;
 
-use axum::extract::Path;
+use axum::extract::{Path, Query};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
@@ -8,6 +9,7 @@ use serde::Deserialize;
 
 use crate::auth::imap_auth::{self, AuthResult};
 use crate::auth::session::{SessionState, SessionStore};
+use crate::auth::sso::{SsoTicket, TicketStore};
 use crate::auth::user_data;
 use crate::config::AppConfig;
 use crate::db;
@@ -586,6 +588,256 @@ pub async fn logout(
     response
 }
 
+/// JSON body expected on `POST /api/auth/sso-ticket`.
+#[derive(Deserialize)]
+pub struct SsoTicketRequest {
+    pub email: String,
+    pub password: String,
+    pub imap_host: Option<String>,
+    pub imap_port: Option<u16>,
+    #[serde(default = "default_tls")]
+    pub imap_tls: bool,
+    pub smtp_host: Option<String>,
+    pub smtp_port: Option<u16>,
+    #[serde(default = "default_tls")]
+    pub smtp_tls: bool,
+}
+
+fn sso_error(status: StatusCode, code: &str, message: &str) -> Response {
+    (
+        status,
+        [("content-type", "application/json")],
+        serde_json::json!({
+            "error": { "code": code, "message": message, "status": status.as_u16() }
+        })
+        .to_string(),
+    )
+        .into_response()
+}
+
+/// Percent-encode a value for a query string (RFC 3986 unreserved set).
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// `POST /api/auth/sso-ticket` — server-to-server credential exchange.
+///
+/// A trusted backend (the mail-rag UI) posts the mailbox credentials with the
+/// shared `X-Oxi-Sso-Secret` header. Credentials are validated against IMAP
+/// exactly like a normal login and the user data is provisioned, but no
+/// session cookies are issued here. Instead a single-use ticket (60 s TTL)
+/// is returned; the visitor's browser redeems it at `GET /api/auth/sso/{ticket}`.
+/// The password never travels through the browser.
+pub async fn sso_ticket(
+    Extension(config): Extension<Arc<AppConfig>>,
+    Extension(tickets): Extension<Arc<TicketStore>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<SsoTicketRequest>,
+) -> Response {
+    let Some(secret) = config
+        .sso_shared_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return sso_error(StatusCode::NOT_FOUND, "SSO_DISABLED", "SSO is not configured");
+    };
+
+    let provided = headers
+        .get("x-oxi-sso-secret")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if provided != secret {
+        return sso_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "Invalid SSO secret");
+    }
+
+    if body.email.trim().is_empty() || body.password.is_empty() {
+        return sso_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", "Email and password are required");
+    }
+
+    let imap_host = body.imap_host.clone().or(config.imap_host.clone());
+    let Some(imap_host) = imap_host else {
+        return sso_error(StatusCode::SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE", "IMAP server not configured");
+    };
+    let smtp_host = body
+        .smtp_host
+        .clone()
+        .or(config.smtp_host.clone())
+        .unwrap_or_else(|| imap_host.clone());
+    let imap_port = body.imap_port.unwrap_or(config.imap_port);
+    let smtp_port = body.smtp_port.unwrap_or(config.smtp_port);
+
+    match imap_auth::validate_imap_credentials(
+        &imap_host,
+        imap_port,
+        body.imap_tls,
+        &body.email,
+        &body.password,
+    )
+    .await
+    {
+        AuthResult::Success => {}
+        AuthResult::InvalidCredentials => {
+            return sso_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "Invalid email or password");
+        }
+        AuthResult::ServerUnreachable(msg) => {
+            return sso_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVICE_UNAVAILABLE",
+                &format!("IMAP unreachable: {msg}"),
+            );
+        }
+    }
+
+    let user_hash = user_data::hash_email(&body.email);
+    if let Err(e) = user_data::provision_user_data(&config.data_dir, &user_hash) {
+        tracing::error!(error = %e, "sso: failed to provision user data");
+        return sso_error(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "Failed to provision user data");
+    }
+
+    // Mirror login: auto-create a default identity for brand-new users.
+    if let Ok(conn) = db::pool::open_user_db(&config.data_dir, &user_hash) {
+        match db::identities::has_identities(&conn) {
+            Ok(false) => {
+                let default_identity = db::identities::CreateIdentity {
+                    email: body.email.clone(),
+                    display_name: String::new(),
+                    signature_html: String::new(),
+                    is_default: true,
+                };
+                if let Err(e) = db::identities::create_identity(&conn, &default_identity) {
+                    tracing::warn!(error = %e, "sso: failed to auto-create default identity");
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "sso: failed to check for existing identities");
+            }
+            _ => {}
+        }
+    }
+
+    let ticket = SessionStore::generate_token();
+    tickets.insert(
+        ticket.clone(),
+        SsoTicket {
+            email: body.email.clone(),
+            password: body.password,
+            imap_host: imap_host.clone(),
+            imap_port,
+            imap_tls: body.imap_tls,
+            smtp_host: smtp_host.clone(),
+            smtp_port,
+            smtp_tls: body.smtp_tls,
+            expires_at: Instant::now() + TicketStore::TTL,
+        },
+    );
+
+    (
+        StatusCode::CREATED,
+        [("content-type", "application/json")],
+        serde_json::json!({ "ticket": ticket, "expires_in": TicketStore::TTL.as_secs() })
+            .to_string(),
+    )
+        .into_response()
+}
+
+/// `GET /api/auth/sso/{ticket}` — browser-side redemption of an SSO ticket.
+///
+/// Consumes the ticket (single use), joins or creates the account session for
+/// the visitor's existing browser binding, sets the session cookies and
+/// redirects into `/mail` — optionally deep-linking to `?folder=&uid=`.
+/// Invalid or expired tickets fall back to the login page.
+pub async fn sso_exchange(
+    Extension(store): Extension<Arc<SessionStore>>,
+    Extension(config): Extension<Arc<AppConfig>>,
+    Extension(tickets): Extension<Arc<TicketStore>>,
+    Path(ticket): Path<String>,
+    headers: axum::http::HeaderMap,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    // normalized_base_path() yields "/" for a root deployment; trim it so the
+    // Location values below are "/login" and "/?…" rather than "//login".
+    let base = config.normalized_base_path().trim_end_matches('/');
+
+    let Some(entry) = tickets.consume(&ticket) else {
+        // Unknown, used or expired ticket → straight to the login page.
+        return (
+            StatusCode::FOUND,
+            [(axum::http::header::LOCATION, format!("{base}/login").as_str())],
+            "",
+        )
+            .into_response();
+    };
+
+    // Keep the visitor's existing browser binding when present so the SSO
+    // account joins their oxi browser instead of replacing it.
+    let existing_browser = extract_browser_id(&headers).filter(|id| store.browser_exists(id));
+    let (browser_id, browser_is_new) = match existing_browser {
+        Some(id) => (id, false),
+        None => (store.create_browser(), true),
+    };
+
+    let (account_id, token) = match store.find_account_token(&browser_id, &entry.email, &entry.imap_host) {
+        Some(pair) => pair,
+        None => store.add_account_to_browser(
+            &browser_id,
+            entry.email.clone(),
+            entry.password,
+            user_data::hash_email(&entry.email),
+            entry.imap_host.clone(),
+            entry.imap_port,
+            entry.imap_tls,
+            entry.smtp_host.clone(),
+            entry.smtp_port,
+            entry.smtp_tls,
+        ),
+    };
+
+    let mut location = format!("{base}/");
+    let mut query_parts: Vec<String> = Vec::new();
+    if let Some(folder) = params.get("folder").filter(|f| !f.is_empty()) {
+        query_parts.push(format!("folder={}", percent_encode(folder)));
+    }
+    if let Some(uid) = params.get("uid").filter(|u| !u.is_empty()) {
+        query_parts.push(format!("uid={}", percent_encode(uid)));
+    }
+    if !query_parts.is_empty() {
+        location.push('?');
+        location.push_str(&query_parts.join("&"));
+    }
+
+    let max_age = config.session_timeout_hours * 3600;
+    let secure = config.environment != "development";
+    let same_site = same_site_policy(&config);
+    let path = cookie_path(&config);
+
+    let mut response = (
+        StatusCode::FOUND,
+        [(axum::http::header::LOCATION, location.as_str())],
+        "",
+    )
+        .into_response();
+    let headers = response.headers_mut();
+    if browser_is_new {
+        if let Ok(header_value) = browser_cookie(&browser_id, max_age, secure, same_site, path).parse() {
+            headers.append("set-cookie", header_value);
+        }
+    }
+    if let Ok(header_value) = account_session_cookie(&account_id, &token, max_age, secure, same_site, path).parse() {
+        headers.append("set-cookie", header_value);
+    }
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -646,6 +898,7 @@ mod tests {
             ai_api_url: None,
             ai_api_key: None,
             ai_model: None,
+            sso_shared_secret: None,
         }
     }
 
@@ -772,5 +1025,211 @@ mod tests {
 
         let cookie = browser_cookie("browser", 3600, true, same_site_policy(&config), cookie_path(&config));
         assert!(cookie.contains("SameSite=Strict"));
+    }
+
+    fn sso_test_config() -> AppConfig {
+        let mut config = test_config("production", None);
+        config.sso_shared_secret = Some("test-secret".to_string());
+        config
+    }
+
+    fn ticket_entry(email: &str) -> SsoTicket {
+        SsoTicket {
+            email: email.to_string(),
+            password: "pw".to_string(),
+            imap_host: "imap.example.com".to_string(),
+            imap_port: 993,
+            imap_tls: true,
+            smtp_host: "smtp.example.com".to_string(),
+            smtp_port: 465,
+            smtp_tls: true,
+            expires_at: Instant::now() + TicketStore::TTL,
+        }
+    }
+
+    fn sso_request(email: &str) -> SsoTicketRequest {
+        SsoTicketRequest {
+            email: email.to_string(),
+            password: "pw".to_string(),
+            imap_host: Some("imap.example.com".to_string()),
+            imap_port: Some(993),
+            imap_tls: true,
+            smtp_host: Some("smtp.example.com".to_string()),
+            smtp_port: Some(465),
+            smtp_tls: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn sso_ticket_disabled_without_secret() {
+        let config = Arc::new(test_config("production", None));
+        let tickets = Arc::new(TicketStore::default());
+        let response = sso_ticket(
+            Extension(config),
+            Extension(tickets),
+            axum::http::HeaderMap::new(),
+            Json(sso_request("a@b.com")),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn sso_ticket_rejects_wrong_secret() {
+        let config = Arc::new(sso_test_config());
+        let tickets = Arc::new(TicketStore::default());
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "x-oxi-sso-secret",
+            axum::http::HeaderValue::from_static("nope"),
+        );
+        let response = sso_ticket(
+            Extension(config),
+            Extension(tickets.clone()),
+            headers,
+            Json(sso_request("a@b.com")),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(tickets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sso_exchange_unknown_ticket_goes_to_login() {
+        let store = Arc::new(SessionStore::new(std::time::Duration::from_secs(3600)));
+        let config = Arc::new(sso_test_config());
+        let tickets = Arc::new(TicketStore::default());
+        let response = sso_exchange(
+            Extension(store),
+            Extension(config),
+            Extension(tickets),
+            Path("bogus".to_string()),
+            axum::http::HeaderMap::new(),
+            Query(std::collections::HashMap::new()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(response.headers().get("location").unwrap(), "/login");
+    }
+
+    #[tokio::test]
+    async fn sso_exchange_redeems_ticket_sets_cookies_and_redirects() {
+        let store = Arc::new(SessionStore::new(std::time::Duration::from_secs(3600)));
+        let config = Arc::new(sso_test_config());
+        let tickets = Arc::new(TicketStore::default());
+        tickets.insert("t1".to_string(), ticket_entry("lt.arh@idgrup.ro"));
+
+        let params = std::collections::HashMap::from([
+            ("folder".to_string(), "INBOX.westgate.H5".to_string()),
+            ("uid".to_string(), "42".to_string()),
+        ]);
+        let response = sso_exchange(
+            Extension(store.clone()),
+            Extension(config.clone()),
+            Extension(tickets.clone()),
+            Path("t1".to_string()),
+            axum::http::HeaderMap::new(),
+            Query(params),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::FOUND);
+        let location = response.headers().get("location").unwrap().to_str().unwrap().to_string();
+        assert!(location.starts_with("/?"), "got {location}");
+        assert!(location.contains("folder=INBOX.westgate.H5"), "got {location}");
+        assert!(location.contains("uid=42"), "got {location}");
+
+        let cookies: Vec<String> = response
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(str::to_string))
+            .collect();
+        assert!(
+            cookies.iter().any(|c| c.starts_with("oxi_browser=")),
+            "missing browser cookie: {cookies:?}"
+        );
+        assert!(
+            cookies.iter().any(|c| c.starts_with("oxi_session_") && c.contains("HttpOnly")),
+            "missing session cookie: {cookies:?}"
+        );
+
+        // Single use: the second redemption bounces to the login page.
+        let second = sso_exchange(
+            Extension(store.clone()),
+            Extension(config),
+            Extension(tickets),
+            Path("t1".to_string()),
+            axum::http::HeaderMap::new(),
+            Query(std::collections::HashMap::new()),
+        )
+        .await;
+        assert_eq!(second.headers().get("location").unwrap(), "/login");
+    }
+
+    #[tokio::test]
+    async fn sso_exchange_reuses_existing_account_for_same_mailbox() {
+        let store = Arc::new(SessionStore::new(std::time::Duration::from_secs(3600)));
+        let config = Arc::new(sso_test_config());
+        let tickets = Arc::new(TicketStore::default());
+
+        let browser = store.create_browser();
+        let (token, account_id) = store.add_account_to_browser(
+            &browser,
+            "lt.arh@idgrup.ro".to_string(),
+            "pw".to_string(),
+            user_data::hash_email("lt.arh@idgrup.ro"),
+            "imap.example.com".to_string(),
+            993,
+            true,
+            "smtp.example.com".to_string(),
+            465,
+            true,
+        );
+        tickets.insert("t2".to_string(), ticket_entry("lt.arh@idgrup.ro"));
+
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "cookie",
+            axum::http::HeaderValue::from_str(&format!("oxi_browser={browser}")).unwrap(),
+        );
+        let response = sso_exchange(
+            Extension(store.clone()),
+            Extension(config),
+            Extension(tickets),
+            Path("t2".to_string()),
+            headers,
+            Query(std::collections::HashMap::new()),
+        )
+        .await;
+
+        let cookies: Vec<String> = response
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(str::to_string))
+            .collect();
+        // The existing browser binding is kept: no new oxi_browser cookie.
+        assert!(
+            !cookies.iter().any(|c| c.starts_with("oxi_browser=")),
+            "unexpected browser cookie: {cookies:?}"
+        );
+        // The same account session is reused.
+        assert!(
+            cookies
+                .iter()
+                .any(|c| c.contains(&format!("oxi_session_{account_id}={token}"))),
+            "expected reused session cookie: {cookies:?}"
+        );
+        assert_eq!(store.get_browser_accounts(&browser).len(), 1);
+    }
+
+    #[test]
+    fn percent_encode_escapes_everything_but_unreserved() {
+        assert_eq!(percent_encode("INBOX.westgate.H5"), "INBOX.westgate.H5");
+        assert_eq!(percent_encode("a b/c&d=e"), "a%20b%2Fc%26d%3De");
+        let encoded = percent_encode("șerbă");
+        assert!(encoded.starts_with("%C8%99"), "got {encoded}");
+        assert!(encoded.chars().all(|c| c.is_ascii()));
     }
 }

@@ -84,6 +84,11 @@ pub struct AppConfig {
     /// Model name used for AI suggestions (e.g. "qwen3.5-9b").
     #[serde(default)]
     pub ai_model: Option<String>,
+
+    /// Shared secret for the server-to-server SSO ticket endpoint (mail-rag
+    /// integration). When unset, the SSO endpoints are disabled.
+    #[serde(default)]
+    pub sso_shared_secret: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

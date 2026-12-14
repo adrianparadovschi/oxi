@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { ThreePanelLayout } from "@/components/shared/ThreePanelLayout";
 import { NavRail } from "@/components/shared/NavRail";
@@ -24,9 +24,22 @@ import { PreferencesLoader } from "@/components/PreferencesLoader";
 export default function MailPage() {
   const viewMode = useUiStore((s: UiState) => s.viewMode);
   const effectiveAnimationMode = useUiStore((s: UiState) => s.effectiveAnimationMode);
+  const setActiveFolder = useUiStore((s) => s.setActiveFolder);
+  const selectMessage = useUiStore((s) => s.selectMessage);
   useKeyboardShortcuts();
   const { showBanner, requestPermission, dismissBanner, handleEvent } = useNotifications();
   const { status: wsStatus, failCount: wsFailCount } = useWebSocket(handleEvent);
+
+  // Deep link: /?folder=X&uid=Y opens that message directly. Used by the
+  // mail-rag UI, whose SSO links land here after redeeming a ticket.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const folder = params.get("folder");
+    if (!folder) return;
+    setActiveFolder(folder);
+    const uid = Number(params.get("uid"));
+    if (Number.isFinite(uid) && uid > 0) selectMessage(uid);
+  }, [setActiveFolder, selectMessage]);
 
   const wsContextValue = useMemo(
     () => ({ status: wsStatus, failCount: wsFailCount }),

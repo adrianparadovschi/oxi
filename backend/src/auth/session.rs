@@ -142,6 +142,41 @@ impl SessionStore {
         self.browsers.contains_key(browser_id)
     }
 
+    /// Find an existing account in a browser matching (email, imap_host),
+    /// returning its id and session token. Used by the SSO exchange to reuse
+    /// an account instead of piling up duplicates on every link click.
+    pub fn find_account_token(&self, browser_id: &str, email: &str, imap_host: &str) -> Option<(String, String)> {
+        let accounts = self
+            .browsers
+            .get(browser_id)
+            .map(|entry| entry.clone())
+            .unwrap_or_default();
+        let email_norm = email.to_lowercase();
+        let host_norm = imap_host.to_lowercase();
+        for account_id in accounts.into_iter() {
+            let Some(session_id) = self
+                .account_to_session
+                .get(&account_id)
+                .map(|r| r.value().clone())
+            else {
+                continue;
+            };
+            let Some(session) = self
+                .sessions
+                .get(&session_id)
+                .map(|r| r.value().clone())
+            else {
+                continue;
+            };
+            if session.email.to_lowercase() == email_norm
+                && session.imap_host.to_lowercase() == host_norm
+            {
+                return Some((account_id, session_id));
+            }
+        }
+        None
+    }
+
     pub fn get_account_session(
         &self,
         browser_id: &str,

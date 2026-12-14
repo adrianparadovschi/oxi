@@ -84,6 +84,7 @@ mod tests {
             ai_api_url: None,
             ai_api_key: None,
             ai_model: None,
+            sso_shared_secret: None,
         })
     }
 

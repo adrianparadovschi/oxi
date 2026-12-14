@@ -61,6 +61,7 @@ fn development_cors(origin: Option<&str>) -> CorsLayer {
 use crate::auth::csrf::csrf_protection;
 use crate::auth::middleware::auth_guard;
 use crate::auth::session::SessionStore;
+use crate::auth::sso::TicketStore;
 use crate::config::{AppConfig, TrustedProxy};
 use crate::imap::client::ImapClient;
 use crate::realtime::events::EventBus;
@@ -212,8 +213,11 @@ pub fn create_router(
         .expect("valid governor config");
 
     // Public auth route: GovernorLayer (outermost) -> CSRF -> handler.
+    let tickets = Arc::new(TicketStore::default());
     let public_auth = Router::new()
         .route("/login", post(auth::login))
+        .route("/sso-ticket", post(auth::sso_ticket))
+        .route("/sso/{ticket}", get(auth::sso_exchange))
         .layer(middleware::from_fn(csrf_protection))
         .layer(GovernorLayer::new(governor_conf));
 
@@ -466,6 +470,7 @@ pub fn create_router(
         .layer(Extension(search_engine))
         .layer(Extension(imap_client))
         .layer(Extension(store))
+        .layer(Extension(tickets))
         .layer(Extension(config.clone()))
         .layer(TraceLayer::new_for_http());
 
