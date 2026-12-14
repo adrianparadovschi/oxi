@@ -34,6 +34,10 @@ vi.mock("@/hooks/useMessages", () => ({
   useMessages: () => ({ data: { messages: [] } }),
 }));
 
+vi.mock("@/hooks/useFolders", () => ({
+  useFolders: () => ({ data: { folders: [] } }),
+}));
+
 vi.mock("@/hooks/useSearch", () => ({
   useSearch: () => mockSearchData,
 }));

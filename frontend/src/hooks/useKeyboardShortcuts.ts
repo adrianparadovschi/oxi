@@ -9,6 +9,7 @@ import {
   useMessages,
 } from "@/hooks/useMessages";
 import { useSearch } from "@/hooks/useSearch";
+import { useFolders } from "@/hooks/useFolders";
 import {
   isValidCommittedSearch,
   normalizeSearchQuery,
@@ -40,6 +41,18 @@ export function useKeyboardShortcuts() {
   const moveMessage = useMoveMessage({ confirmation: true });
   const deleteMessage = useDeleteMessage({ confirmation: true });
   const { data } = useMessages(activeFolder);
+  const { data: foldersData } = useFolders();
+
+  // Trash is not always named "Trash" (e.g. "INBOX.Trash" on some servers);
+  // resolve the real mailbox from the \Trash special-use attribute.
+  const trashFolder = useMemo(() => {
+    const folders = foldersData?.folders ?? [];
+    return (
+      folders.find((f) => f.attributes?.includes("\\Trash"))?.name ??
+      folders.find((f) => f.name.toLowerCase().includes("trash"))?.name ??
+      "Trash"
+    );
+  }, [foldersData]);
 
   const normalizedQuery = normalizeSearchQuery(searchQuery);
   const hasActiveSearch = searchActive && isValidCommittedSearch(normalizedQuery);
@@ -185,7 +198,7 @@ export function useKeyboardShortcuts() {
         case "Delete":
         case "Backspace":
           e.preventDefault();
-          if (activeFolder === "Trash") {
+          if (activeFolder === trashFolder) {
             deleteMessage.mutate(
               { folder: activeFolder, uid: selectedMessageUid },
             );
@@ -193,7 +206,7 @@ export function useKeyboardShortcuts() {
             moveMessage.mutate(
               {
                 fromFolder: activeFolder,
-                toFolder: "Trash",
+                toFolder: trashFolder,
                 uid: selectedMessageUid,
               },
             );
@@ -288,5 +301,6 @@ export function useKeyboardShortcuts() {
     searchResults,
     selectSearchResult,
     getSearchNavigationTarget,
+    trashFolder,
   ]);
 }

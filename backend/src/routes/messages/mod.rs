@@ -879,6 +879,166 @@ pub async fn update_flags(
     Ok(Json(serde_json::json!({ "status": "ok" })).into_response())
 }
 
+/// Resolve the real trash mailbox for a soft-delete.
+///
+/// "Trash" is a convention, not a fact: servers may name it differently
+/// (e.g. "INBOX.Trash") or mark the real one with the IMAP \Trash
+/// special-use attribute. Preference order: cached folder flags, a fresh
+/// IMAP LIST (\Trash attribute first, then known name conventions), and
+/// None when nothing trash-like exists — the caller then keeps the
+/// requested name and the server error surfaces naturally.
+pub(crate) async fn resolve_trash_folder(
+    session: &SessionState,
+    config: &AppConfig,
+    imap_client: &Arc<dyn ImapClient>,
+    creds: &ImapCredentials,
+) -> Option<String> {
+    let has_trash_attr = |attrs: &[String]| {
+        attrs.iter().any(|a| a.trim().eq_ignore_ascii_case("\\Trash"))
+    };
+
+    // 1. Cached folder list (kept fresh by /api/folders and WS events).
+    if let Ok(conn) = db::pool::open_user_db(&config.data_dir, &session.user_hash) {
+        if let Ok(folders) = db::folders::get_all_folders(&conn) {
+            if let Some(name) = folders
+                .iter()
+                .find(|f| has_trash_attr(&f.flags.split(',').map(String::from).collect::<Vec<_>>()))
+                .map(|f| f.name.clone())
+            {
+                return Some(name);
+            }
+        }
+    }
+
+    // 2. Fresh IMAP LIST — covers servers whose folder list is not cached yet.
+    let listed = imap_client.list_folders(creds).await.ok()?;
+    if let Some(f) = listed.iter().find(|f| has_trash_attr(&f.attributes)) {
+        return Some(f.name.clone());
+    }
+
+    // 3. Known name conventions as a last resort (existence verified).
+    for candidate in ["Trash", "INBOX.Trash"] {
+        if listed.iter().any(|f| f.name.eq_ignore_ascii_case(candidate)) {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod trash_resolution_tests {
+    use super::*;
+    use crate::imap::client::mock::MockImapClient;
+    use crate::imap::types::ImapFolder;
+
+    fn imap_folder(name: &str, attrs: &[&str]) -> ImapFolder {
+        ImapFolder {
+            name: name.to_string(),
+            delimiter: None,
+            attributes: attrs.iter().map(|a| a.to_string()).collect(),
+        }
+    }
+
+    fn test_creds() -> ImapCredentials {
+        ImapCredentials {
+            host: "imap.example.com".to_string(),
+            port: 993,
+            tls: true,
+            email: "alice@example.com".to_string(),
+            password: "pw".to_string(),
+        }
+    }
+
+    fn env(data_dir: &str) -> (Arc<AppConfig>, SessionState) {
+        let creds = test_creds();
+        let config = Arc::new(AppConfig {
+            imap_host: Some(creds.host.clone()),
+            data_dir: data_dir.to_string(),
+            ..serde_json::from_str::<AppConfig>("{}").unwrap()
+        });
+        let session = SessionState {
+            account_id: "test".into(),
+            email: creds.email.clone(),
+            password: creds.password.clone(),
+            user_hash: "trash-test".into(),
+            imap_host: creds.host.clone(),
+            imap_port: creds.port,
+            imap_tls: creds.tls,
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 465,
+            smtp_tls: true,
+            last_accessed: std::time::Instant::now(),
+            timeout_override: None,
+        };
+        (config, session)
+    }
+
+    fn mock_client(folders: Vec<ImapFolder>) -> Arc<dyn ImapClient> {
+        Arc::new(MockImapClient::new().with_folders(folders))
+    }
+
+    #[tokio::test]
+    async fn resolves_folder_marked_with_trash_attribute() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, session) = env(dir.path().to_str().unwrap());
+        let client = mock_client(vec![
+            imap_folder("INBOX", &[]),
+            imap_folder("INBOX.Trash", &["\\Trash"]),
+        ]);
+        let got = resolve_trash_folder(&session, &config, &client, &test_creds()).await;
+        assert_eq!(got.as_deref(), Some("INBOX.Trash"));
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_known_trash_name_without_attribute() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, session) = env(dir.path().to_str().unwrap());
+        let client = mock_client(vec![
+            imap_folder("INBOX", &[]),
+            imap_folder("INBOX.Trash", &[]),
+            imap_folder("Sent", &[]),
+        ]);
+        let got = resolve_trash_folder(&session, &config, &client, &test_creds()).await;
+        assert_eq!(got.as_deref(), Some("INBOX.Trash"));
+    }
+
+    #[tokio::test]
+    async fn prefers_plain_trash_name_when_no_attribute() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, session) = env(dir.path().to_str().unwrap());
+        let client = mock_client(vec![
+            imap_folder("INBOX", &[]),
+            imap_folder("Trash", &[]),
+        ]);
+        let got = resolve_trash_folder(&session, &config, &client, &test_creds()).await;
+        assert_eq!(got.as_deref(), Some("Trash"));
+    }
+
+    #[tokio::test]
+    async fn returns_none_when_no_trash_like_folder_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, session) = env(dir.path().to_str().unwrap());
+        let client = mock_client(vec![imap_folder("INBOX", &[]), imap_folder("Sent", &[])]);
+        let got = resolve_trash_folder(&session, &config, &client, &test_creds()).await;
+        assert_eq!(got, None);
+    }
+
+    #[tokio::test]
+    async fn cached_folder_flags_win_over_fresh_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let (config, session) = env(path);
+        // Cache an explicitly \Trash-marked folder; the fresh list offers a
+        // different candidate — the cache must win.
+        let conn = db::pool::open_user_db(path, &session.user_hash).unwrap();
+        db::folders::upsert_folder(&conn, "Trash.local", None, None, "\\Trash", true, 0, 0, 0, 0).unwrap();
+        drop(conn);
+        let client = mock_client(vec![imap_folder("INBOX.Trash", &["\\Trash"])]);
+        let got = resolve_trash_folder(&session, &config, &client, &test_creds()).await;
+        assert_eq!(got.as_deref(), Some("Trash.local"));
+    }
+}
+
 /// `POST /api/messages/move`
 ///
 /// Moves a message from one folder to another on the IMAP server and
@@ -892,9 +1052,19 @@ pub async fn move_message_handler(
 ) -> Result<Response, AppError> {
     let creds = build_creds(&session, &config)?;
 
+    // "Trash" may not be the server's real trash name (e.g. "INBOX.Trash");
+    // resolve it so soft-delete keeps working on any folder layout.
+    let to_folder = if body.to_folder.eq_ignore_ascii_case("trash") {
+        resolve_trash_folder(&session, &config, &imap_client, &creds)
+            .await
+            .unwrap_or_else(|| body.to_folder.clone())
+    } else {
+        body.to_folder.clone()
+    };
+
     // Move on IMAP server.
     imap_client
-        .move_message(&creds, &body.from_folder, body.uid, &body.to_folder)
+        .move_message(&creds, &body.from_folder, body.uid, &to_folder)
         .await
         .map_err(|e| AppError::ServiceUnavailable(format!("IMAP error: {e}")))?;
 
@@ -934,13 +1104,13 @@ pub async fn move_message_handler(
 
     // Bump destination folder unread count if the moved message was unread.
     if was_unread {
-        db::folders::adjust_unread_count(&conn, &body.to_folder, 1)
+        db::folders::adjust_unread_count(&conn, &to_folder, 1)
             .map_err(|e| AppError::InternalError(format!("Database error: {e}")))?;
     }
 
     // Invalidate destination folder cache so the next list request forces an
     // IMAP resync and picks up the moved message with its new UID.
-    db::folders::invalidate_folder_freshness(&conn, &body.to_folder)
+    db::folders::invalidate_folder_freshness(&conn, &to_folder)
         .map_err(|e| AppError::InternalError(format!("Database error: {e}")))?;
 
     Ok(Json(serde_json::json!({ "status": "ok" })).into_response())
