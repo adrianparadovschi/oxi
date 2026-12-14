@@ -817,7 +817,11 @@ pub async fn sso_exchange(
 
     let max_age = config.session_timeout_hours * 3600;
     let secure = config.environment != "development";
-    let same_site = same_site_policy(&config);
+    // SSO entry is a cross-site top-level navigation: with Strict the browser
+    // would never present (or keep useful) cookies here and every click would
+    // create a fresh account. Lax lets cookies ride top-level GET navigations;
+    // state-changing routes remain protected by the X-Requested-With CSRF check.
+    let same_site = "Lax";
     let path = cookie_path(&config);
 
     let mut response = (
