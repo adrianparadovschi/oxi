@@ -817,10 +817,12 @@ pub async fn sso_exchange(
     if let Some(uid) = params.get("uid").filter(|u| !u.is_empty()) {
         query_parts.push(format!("uid={}", percent_encode(uid)));
     }
-    if !query_parts.is_empty() {
-        location.push('?');
-        location.push_str(&query_parts.join("&"));
-    }
+    // Always tell the frontend which account the deep link belongs to: the
+    // visitor may have another account active in this browser, and the
+    // folder/uid only exist for the SSO'd one.
+    query_parts.push(format!("account={}", percent_encode(&account_id)));
+    location.push('?');
+    location.push_str(&query_parts.join("&"));
 
     let max_age = config.session_timeout_hours * 3600;
     let secure = config.environment != "development";
@@ -1149,6 +1151,7 @@ mod tests {
         assert!(location.starts_with("/?"), "got {location}");
         assert!(location.contains("folder=INBOX.westgate.H5"), "got {location}");
         assert!(location.contains("uid=42"), "got {location}");
+        assert!(location.contains("account="), "missing account activation param: {location}");
 
         let cookies: Vec<String> = response
             .headers()

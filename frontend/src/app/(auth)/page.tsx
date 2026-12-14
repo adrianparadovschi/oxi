@@ -11,6 +11,7 @@ import { CalendarPanel } from "@/components/calendar/CalendarPanel";
 import { ContactsPanel } from "@/components/contacts/ContactsPanel";
 import { SettingsPanel } from "@/components/settings/SettingsPanel";
 import { useUiStore } from "@/stores/useUiStore";
+import { useAuthStore } from "@/stores/useAuthStore";
 import type { UiState } from "@/stores/useUiStore";
 import { useKeyboardShortcuts } from "@/hooks/useKeyboardShortcuts";
 import { useWebSocket } from "@/hooks/useWebSocket";
@@ -32,8 +33,18 @@ export default function MailPage() {
 
   // Deep link: /?folder=X&uid=Y opens that message directly. Used by the
   // mail-rag UI, whose SSO links land here after redeeming a ticket.
+  // `account=` activates the mailbox the link belongs to — the visitor may
+  // have another account active in this browser, under which folder/uid
+  // would not resolve.
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
+    const account = params.get("account");
+    if (account) {
+      const auth = useAuthStore.getState();
+      if (auth.activeAccountId !== account && auth.accounts.some((a) => a.id === account)) {
+        auth.setActiveAccount(account);
+      }
+    }
     const folder = params.get("folder");
     if (!folder) return;
     setActiveFolder(folder);

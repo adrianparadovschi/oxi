@@ -80,6 +80,7 @@ vi.mock("@/components/PreferencesLoader", () => ({
 }));
 
 import MailPage from "../page";
+import { useAuthStore } from "@/stores/useAuthStore";
 
 describe("Mail page motion transitions", () => {
   it("uses animated wrappers for all views in non-off modes", () => {
@@ -146,6 +147,38 @@ describe("MailPage deep link (?folder=&uid=)", () => {
       expect(mockUiState.setActiveFolder).not.toHaveBeenCalled();
       expect(mockUiState.selectMessage).not.toHaveBeenCalled();
     } finally {
+      window.history.replaceState({}, "", "/");
+    }
+  });
+
+  it("activates the SSO account named in the query string", () => {
+    window.history.replaceState({}, "", "/?account=acc-sso&folder=INBOX&uid=3");
+    useAuthStore.setState({
+      accounts: [
+        { id: "acc-sso", email: "lt.arh@idgrup.ro", imapHost: "m.idgrup.ro", smtpHost: "m.idgrup.ro" },
+      ],
+      activeAccountId: "acc-old",
+    });
+    try {
+      render(<MailPage />);
+      expect(useAuthStore.getState().activeAccountId).toBe("acc-sso");
+    } finally {
+      useAuthStore.setState({ accounts: [], activeAccountId: null });
+      window.history.replaceState({}, "", "/");
+    }
+  });
+
+  it("leaves the active account untouched when the param names an unknown account", () => {
+    window.history.replaceState({}, "", "/?account=ghost&folder=INBOX&uid=3");
+    useAuthStore.setState({
+      accounts: [{ id: "acc-old", email: "a@b.ro", imapHost: "h", smtpHost: "h" }],
+      activeAccountId: "acc-old",
+    });
+    try {
+      render(<MailPage />);
+      expect(useAuthStore.getState().activeAccountId).toBe("acc-old");
+    } finally {
+      useAuthStore.setState({ accounts: [], activeAccountId: null });
       window.history.replaceState({}, "", "/");
     }
   });
