@@ -786,21 +786,28 @@ pub async fn sso_exchange(
         None => (store.create_browser(), true),
     };
 
-    let (account_id, token) = match store.find_account_token(&browser_id, &entry.email, &entry.imap_host) {
-        Some(pair) => pair,
-        None => store.add_account_to_browser(
-            &browser_id,
-            entry.email.clone(),
-            entry.password,
-            user_data::hash_email(&entry.email),
-            entry.imap_host.clone(),
-            entry.imap_port,
-            entry.imap_tls,
-            entry.smtp_host.clone(),
-            entry.smtp_port,
-            entry.smtp_tls,
-        ),
-    };
+    // NOTE: add_account_to_browser returns (SessionId, AccountId) — token
+    // FIRST. Keep this destructuring in sync or the session cookie would be
+    // issued with name and value swapped.
+    let (account_id, token): (String, String) =
+        match store.find_account_token(&browser_id, &entry.email, &entry.imap_host) {
+            Some((aid, tok)) => (aid, tok),
+            None => {
+                let (new_token, new_account_id) = store.add_account_to_browser(
+                    &browser_id,
+                    entry.email.clone(),
+                    entry.password,
+                    user_data::hash_email(&entry.email),
+                    entry.imap_host.clone(),
+                    entry.imap_port,
+                    entry.imap_tls,
+                    entry.smtp_host.clone(),
+                    entry.smtp_port,
+                    entry.smtp_tls,
+                );
+                (new_account_id, new_token)
+            }
+        };
 
     let mut location = format!("{base}/");
     let mut query_parts: Vec<String> = Vec::new();
@@ -1158,6 +1165,21 @@ mod tests {
             "missing session cookie: {cookies:?}"
         );
 
+        // The session cookie must carry the REAL account_id in its name and
+        // the REAL token as value — a swap here silently breaks every
+        // authenticated request (the store then reports the session expired).
+        let session_cookie = cookies.iter()
+            .find(|c| c.starts_with("oxi_session_"))
+            .expect("session cookie");
+        let pair = session_cookie.split(';').next().expect("cookie pair");
+        let (name, value) = pair.split_once('=').expect("cookie name=value");
+        let account_from_name = name.strip_prefix("oxi_session_").expect("cookie prefix");
+        let session = store.get(value).expect("cookie value must resolve to a live session");
+        assert_eq!(
+            session.account_id, account_from_name,
+            "session cookie name/value are swapped!"
+        );
+
         // Single use: the second redemption bounces to the login page.
         let second = sso_exchange(
             Extension(store.clone()),
@@ -1218,13 +1240,17 @@ mod tests {
             !cookies.iter().any(|c| c.starts_with("oxi_browser=")),
             "unexpected browser cookie: {cookies:?}"
         );
-        // The same account session is reused.
-        assert!(
-            cookies
-                .iter()
-                .any(|c| c.contains(&format!("oxi_session_{account_id}={token}"))),
-            "expected reused session cookie: {cookies:?}"
-        );
+        // The same account session is reused, with a resolvable cookie pair.
+        let session_cookie = cookies.iter()
+            .find(|c| c.starts_with("oxi_session_"))
+            .expect("session cookie");
+        let pair = session_cookie.split(';').next().expect("cookie pair");
+        let (name, value) = pair.split_once('=').expect("cookie name=value");
+        let account_from_name = name.strip_prefix("oxi_session_").expect("cookie prefix");
+        let session = store.get(value).expect("cookie value must resolve to a live session");
+        assert_eq!(session.account_id, account_from_name);
+        assert_eq!(session.account_id, account_id);
+        assert_eq!(value, token);
         assert_eq!(store.get_browser_accounts(&browser).len(), 1);
     }
 
