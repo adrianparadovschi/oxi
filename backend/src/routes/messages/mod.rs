@@ -22,16 +22,24 @@ use crate::search::engine::{IndexableMessage, SearchEngine, UserIndex};
 // Helper: build IMAP credentials from session + config
 // ---------------------------------------------------------------------------
 
-fn build_creds(session: &SessionState, config: &AppConfig) -> Result<ImapCredentials, AppError> {
-    let imap_host = config
-        .imap_host
-        .as_deref()
-        .ok_or_else(|| AppError::ServiceUnavailable("Mail server not configured".to_string()))?;
+// Build IMAP credentials for an operation. Per-account settings (captured at
+// login, e.g. the mail-rag SSO sessions on a LAN IMAP endpoint) take
+// precedence; the server config is only a fallback for sessions without one.
+pub(crate) fn build_creds(session: &SessionState, config: &AppConfig) -> Result<ImapCredentials, AppError> {
+    let (host, port, tls) = if session.imap_host.trim().is_empty() {
+        let h = config
+            .imap_host
+            .as_deref()
+            .ok_or_else(|| AppError::ServiceUnavailable("Mail server not configured".to_string()))?;
+        (h.to_string(), config.imap_port, config.tls_enabled)
+    } else {
+        (session.imap_host.clone(), session.imap_port, session.imap_tls)
+    };
 
     Ok(ImapCredentials {
-        host: imap_host.to_string(),
-        port: config.imap_port,
-        tls: config.tls_enabled,
+        host,
+        port,
+        tls,
         email: session.email.clone(),
         password: session.password.clone(),
     })

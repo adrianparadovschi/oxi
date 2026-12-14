@@ -9,7 +9,7 @@ use crate::auth::session::SessionState;
 use crate::config::AppConfig;
 use crate::db;
 use crate::error::AppError;
-use crate::imap::client::{ImapClient, ImapCredentials};
+use crate::imap::client::ImapClient;
 
 #[derive(Serialize)]
 struct QuotaResponse {
@@ -29,18 +29,7 @@ pub async fn get_quota(
     Extension(config): Extension<Arc<AppConfig>>,
     Extension(imap_client): Extension<Arc<dyn ImapClient>>,
 ) -> Result<Response, AppError> {
-    let imap_host = config
-        .imap_host
-        .as_deref()
-        .ok_or_else(|| AppError::ServiceUnavailable("Mail server not configured".to_string()))?;
-
-    let creds = ImapCredentials {
-        host: imap_host.to_string(),
-        port: config.imap_port,
-        tls: config.tls_enabled,
-        email: session.email.clone(),
-        password: session.password.clone(),
-    };
+    let creds = crate::routes::messages::build_creds(&session, &config)?;
 
     // Try IMAP GETQUOTAROOT first.
     let quota = imap_client.get_quota(&creds).await.unwrap_or(None);

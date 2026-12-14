@@ -77,18 +77,7 @@ fn build_creds(
     session: &SessionState,
     config: &AppConfig,
 ) -> Result<ImapCredentials, AppError> {
-    let imap_host = config
-        .imap_host
-        .as_deref()
-        .ok_or_else(|| AppError::ServiceUnavailable("Mail server not configured".to_string()))?;
-
-    Ok(ImapCredentials {
-        host: imap_host.to_string(),
-        port: config.imap_port,
-        tls: config.tls_enabled,
-        email: session.email.clone(),
-        password: session.password.clone(),
-    })
+    crate::routes::messages::build_creds(session, config)
 }
 
 // ---------------------------------------------------------------------------

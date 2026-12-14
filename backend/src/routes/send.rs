@@ -9,7 +9,7 @@ use crate::auth::session::SessionState;
 use crate::config::AppConfig;
 use crate::db;
 use crate::error::AppError;
-use crate::imap::client::{ImapClient, ImapCredentials};
+use crate::imap::client::ImapClient;
 use crate::smtp::client::{AttachmentData, SendableMessage, SmtpClient, SmtpCredentials};
 
 #[derive(Debug, Deserialize)]
@@ -67,17 +67,21 @@ pub async fn send_message_handler(
         ));
     }
 
-    // Check that SMTP is configured.
-    let smtp_host = config
-        .smtp_host
-        .as_deref()
-        .ok_or_else(|| AppError::ServiceUnavailable("SMTP server not configured".to_string()))?;
+    // Per-account SMTP settings win; the server config is the fallback.
+    let (smtp_host, smtp_port, smtp_tls) = if session.smtp_host.trim().is_empty() {
+        let h = config
+            .smtp_host
+            .as_deref()
+            .ok_or_else(|| AppError::ServiceUnavailable("SMTP server not configured".to_string()))?;
+        (h.to_string(), config.smtp_port, config.tls_enabled)
+    } else {
+        (session.smtp_host.clone(), session.smtp_port, session.smtp_tls)
+    };
 
-    // Build SMTP credentials from config + session.
     let smtp_creds = SmtpCredentials {
-        host: smtp_host.to_string(),
-        port: config.smtp_port,
-        tls: config.tls_enabled,
+        host: smtp_host,
+        port: smtp_port,
+        tls: smtp_tls,
         email: session.email.clone(),
         password: session.password.clone(),
     };
@@ -126,15 +130,8 @@ pub async fn send_message_handler(
         .map_err(|e| AppError::ServiceUnavailable(format!("Failed to send email: {e}")))?;
 
     // Best-effort: append a copy to the "Sent" folder via IMAP.
-    // Don't fail the send if this fails.
-    if let Some(imap_host) = config.imap_host.as_deref() {
-        let imap_creds = ImapCredentials {
-            host: imap_host.to_string(),
-            port: config.imap_port,
-            tls: config.tls_enabled,
-            email: session.email.clone(),
-            password: session.password.clone(),
-        };
+    // Don't fail the send if this fails. Per-account IMAP settings win.
+    if let Ok(imap_creds) = crate::routes::messages::build_creds(&session, &config) {
 
         // Build RFC822 bytes for IMAP APPEND using lettre's Message builder.
         if let Ok(rfc822_bytes) = build_rfc822_bytes(&message, &message_id) {

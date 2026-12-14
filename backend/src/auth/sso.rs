@@ -50,12 +50,9 @@ impl TicketStore {
         }
     }
 
-    pub fn len(&self) -> usize {
-        self.inner.lock().expect("ticket store poisoned").len()
-    }
-
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.inner.lock().expect("ticket store poisoned").len() == 0
     }
 }
 

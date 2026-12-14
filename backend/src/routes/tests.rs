@@ -186,6 +186,28 @@
         (browser_id, account_id, token)
     }
 
+    /// Helper: account WITHOUT per-account SMTP settings, so the send path
+    /// falls back to the server config (and 503s when config lacks one).
+    fn setup_test_account_no_smtp(
+        store: &SessionStore,
+        email: &str,
+    ) -> (String, String, String) {
+        let browser_id = store.create_browser();
+        let (token, account_id) = store.add_account_to_browser(
+            &browser_id,
+            email.to_string(),
+            "password".to_string(),
+            crate::auth::user_data::hash_email(email),
+            "imap.example.com".to_string(),
+            993,
+            true,
+            String::new(),
+            0,
+            false,
+        );
+        (browser_id, account_id, token)
+    }
+
     /// Helper: build auth headers for multi-account requests.
     fn auth_headers(browser_id: &str, account_id: &str, token: &str) -> Vec<(&'static str, String)> {
         vec![
@@ -1813,7 +1835,7 @@
             data_dir.path().to_str().unwrap(),
         );
         let store = test_store();
-        let (browser_id, account_id, token) = setup_test_account(&store, "alice@example.com");
+        let (browser_id, account_id, token) = setup_test_account_no_smtp(&store, "alice@example.com");
 
         let user_hash = crate::auth::user_data::hash_email("alice@example.com");
         provision_user_db(data_dir.path().to_str().unwrap(), &user_hash);
