@@ -41,6 +41,24 @@
     }
   },
   "settings": {
+    "ai": {
+      "title": "Response AI",
+      "subtitle": "Endpoint personal para las sugerencias de respuesta de IA, guardado por buz\u00f3n.",
+      "loading": "Cargando los ajustes de IA...",
+      "url": {
+        "label": "Ollama URL",
+        "description": "URL base compatible con OpenAI usada para generar las variantes de respuesta. D\u00e9jala en el valor predeterminado del servidor salvo que este buz\u00f3n necesite otro endpoint.",
+        "placeholder": "http://host:11434/v1",
+        "usingDefault": "Se usa el endpoint predeterminado del servidor.",
+        "overridden": "Endpoint personalizado para este buz\u00f3n. Predeterminado del servidor: {url}",
+        "invalid": "Introduce una URL v\u00e1lida que empiece por http:// o https://."
+      },
+      "save": "Guardar",
+      "saving": "Guardando...",
+      "saved": "Ajustes de IA guardados.",
+      "saveFailed": "No se ha podido guardar: {message}",
+      "reset": "Usar el predeterminado del servidor"
+    },
     "display": {
       "title": "Apariencia",
       "subtitle": "Personaliza el aspecto y la disposición de la aplicación.",

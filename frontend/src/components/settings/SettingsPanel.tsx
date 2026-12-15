@@ -3,6 +3,7 @@
 import { DisplaySettings } from "./DisplaySettings";
 import { IdentitySettings } from "./IdentitySettings";
 import { NotificationSettings } from "./NotificationSettings";
+import { ResponseAiSettings } from "./ResponseAiSettings";
 
 export function SettingsPanel() {
   return (
@@ -14,6 +15,7 @@ export function SettingsPanel() {
         <DisplaySettings />
         <NotificationSettings />
         <IdentitySettings />
+        <ResponseAiSettings />
       </div>
     </div>
   );

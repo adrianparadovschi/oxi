@@ -5,7 +5,9 @@ use axum::extract::Extension;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
+use crate::auth::session::SessionState;
 use crate::config::AppConfig;
+use crate::db;
 use crate::error::AppError;
 
 /// Maximum number of characters of the original email sent to the model.
@@ -91,23 +93,57 @@ pub struct ReplySuggestionsResponse {
     pub suggestions: Vec<Suggestion>,
 }
 
-/// Handler for `POST /api/ai/reply-suggestions`.
-///
-/// Calls an OpenAI-compatible chat-completions endpoint (configured via the
-/// `AI_API_URL`, `AI_API_KEY` and `AI_MODEL` environment variables) and returns
-/// several reply variants for the email being replied to.
-pub async fn reply_suggestions_handler(
-    Extension(config): Extension<Arc<AppConfig>>,
-    Json(req): Json<ReplySuggestionsRequest>,
-) -> Result<Json<ReplySuggestionsResponse>, AppError> {
-    let api_url = config
+/// Resolves the OpenAI-compatible base URL for one request: the personal
+/// per-mailbox override from Settings → Response AI (stored in the user's own
+/// SQLite DB) wins; the server-wide `AI_API_URL` env var is the fallback.
+/// A broken user DB never disables the assistant — it falls back to the
+/// default (with a warning).
+fn resolve_api_url(session: &SessionState, config: &AppConfig) -> Option<String> {
+    match db::pool::open_user_db(&config.data_dir, &session.user_hash) {
+        Ok(conn) => match db::ai_preferences::get_preferences(&conn) {
+            Ok(prefs) => {
+                let url = prefs
+                    .ollama_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if url.is_some() {
+                    return url;
+                }
+            }
+            Err(e) => tracing::warn!(
+                error = %e,
+                "could not read per-user AI preferences; using the server default"
+            ),
+        },
+        Err(e) => tracing::warn!(
+            error = %e,
+            "could not open the user database for AI preferences; using the server default"
+        ),
+    }
+    config
         .ai_api_url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            AppError::ServiceUnavailable("Asistentul AI nu este configurat".to_string())
-        })?;
+        .map(str::to_string)
+}
+
+/// Handler for `POST /api/ai/reply-suggestions`.
+///
+/// Calls an OpenAI-compatible chat-completions endpoint — the URL configured
+/// per mailbox in Settings → Response AI, falling back to the `AI_API_URL`
+/// env var — with `AI_API_KEY` and `AI_MODEL`, and returns several reply
+/// variants for the email being replied to.
+pub async fn reply_suggestions_handler(
+    Extension(session): Extension<SessionState>,
+    Extension(config): Extension<Arc<AppConfig>>,
+    Json(req): Json<ReplySuggestionsRequest>,
+) -> Result<Json<ReplySuggestionsResponse>, AppError> {
+    let api_url = resolve_api_url(&session, &config).ok_or_else(|| {
+        AppError::ServiceUnavailable("Asistentul AI nu este configurat".to_string())
+    })?;
     let model = config
         .ai_model
         .as_deref()
@@ -550,10 +586,8 @@ mod tests {
         format!("http://127.0.0.1:{port}/v1")
     }
 
-    #[tokio::test]
-    async fn handler_calls_ai_and_returns_suggestions() {
-        let api_url = spawn_mock_ai_server(&["Răspuns unu", "Răspuns doi", "Răspuns trei"]);
-        let config = Arc::new(AppConfig {
+    fn test_config(data_dir: &str, ai_api_url: Option<String>) -> Arc<AppConfig> {
+        Arc::new(AppConfig {
             host: "127.0.0.1".to_string(),
             port: 3100,
             imap_host: None,
@@ -561,7 +595,7 @@ mod tests {
             smtp_host: None,
             smtp_port: 587,
             tls_enabled: true,
-            data_dir: "/tmp/oxi-test".to_string(),
+            data_dir: data_dir.to_string(),
             session_timeout_hours: 24,
             static_dir: "/tmp/oxi-test-static".to_string(),
             environment: "development".to_string(),
@@ -569,22 +603,53 @@ mod tests {
             serve_static: true,
             cors_origin: None,
             trusted_proxies: None,
-            ai_api_url: Some(api_url),
+            ai_api_url,
             ai_api_key: None,
             ai_model: Some("test-model".to_string()),
             sso_shared_secret: None,
-        });
+        })
+    }
 
-        let req = ReplySuggestionsRequest {
+    fn test_session() -> SessionState {
+        SessionState {
+            account_id: "acc-1".to_string(),
+            email: "alice@example.com".to_string(),
+            password: "password".to_string(),
+            user_hash: crate::auth::user_data::hash_email("alice@example.com"),
+            imap_host: "imap.example.com".to_string(),
+            imap_port: 993,
+            imap_tls: true,
+            smtp_host: "smtp.example.com".to_string(),
+            smtp_port: 587,
+            smtp_tls: true,
+            last_accessed: std::time::Instant::now(),
+            timeout_override: None,
+        }
+    }
+
+    fn test_request() -> ReplySuggestionsRequest {
+        ReplySuggestionsRequest {
             original_text: "Te rog confirmă primirea documentului.".to_string(),
             subject: "Document".to_string(),
             sender: "ana@example.com".to_string(),
             instruction: None,
             language: None,
             sender_name: Some("Ioan Pop".to_string()),
-        };
+        }
+    }
 
-        let result = reply_suggestions_handler(Extension(config), Json(req)).await;
+    #[tokio::test]
+    async fn handler_calls_ai_and_returns_suggestions() {
+        let api_url = spawn_mock_ai_server(&["Răspuns unu", "Răspuns doi", "Răspuns trei"]);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = test_config(tmp.path().to_str().unwrap(), Some(api_url));
+
+        let result = reply_suggestions_handler(
+            Extension(test_session()),
+            Extension(config),
+            Json(test_request()),
+        )
+        .await;
         let response = result.expect("handler should succeed against the mock server");
         let suggestions = &response.0.suggestions;
 
@@ -596,5 +661,84 @@ mod tests {
         assert_eq!(suggestions[1].text, "Răspuns doi\n\nIoan Pop");
         assert_eq!(suggestions[2].label, "Detaliat");
         assert_eq!(suggestions[2].text, "Răspuns trei\n\nIoan Pop");
+    }
+
+    #[tokio::test]
+    async fn handler_uses_per_user_ollama_url_override() {
+        // The server default points at a dead endpoint; the personal override
+        // in the user's DB points at the mock — success proves the override won.
+        let mock_url = spawn_mock_ai_server(&["Doar din override"]);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = test_config(
+            tmp.path().to_str().unwrap(),
+            Some("http://127.0.0.1:1/v1".to_string()),
+        );
+        let session = test_session();
+
+        let conn = db::pool::open_user_db(&config.data_dir, &session.user_hash).unwrap();
+        db::ai_preferences::update_preferences(
+            &conn,
+            &db::ai_preferences::UpdateAiPreferences {
+                ollama_url: Some(Some(mock_url)),
+            },
+        )
+        .unwrap();
+        drop(conn);
+
+        let result = reply_suggestions_handler(
+            Extension(session),
+            Extension(config),
+            Json(test_request()),
+        )
+        .await;
+        let response = result.expect("per-user override should route to the mock server");
+        assert_eq!(response.0.suggestions[0].text, "Doar din override\n\nIoan Pop");
+    }
+
+    #[tokio::test]
+    async fn handler_falls_back_to_server_default_without_override() {
+        // Empty override stored → the server default (mock) must be used.
+        let mock_url = spawn_mock_ai_server(&["De la server default"]);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = test_config(tmp.path().to_str().unwrap(), Some(mock_url));
+        let session = test_session();
+
+        let conn = db::pool::open_user_db(&config.data_dir, &session.user_hash).unwrap();
+        db::ai_preferences::update_preferences(
+            &conn,
+            &db::ai_preferences::UpdateAiPreferences {
+                ollama_url: Some(None),
+            },
+        )
+        .unwrap();
+        drop(conn);
+
+        let result = reply_suggestions_handler(
+            Extension(session),
+            Extension(config),
+            Json(test_request()),
+        )
+        .await;
+        let response = result.expect("server default should be used");
+        assert_eq!(response.0.suggestions[0].text, "De la server default\n\nIoan Pop");
+    }
+
+    #[tokio::test]
+    async fn handler_errors_without_any_url_configured() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = test_config(tmp.path().to_str().unwrap(), None);
+
+        let result = reply_suggestions_handler(
+            Extension(test_session()),
+            Extension(config),
+            Json(test_request()),
+        )
+        .await;
+        match result {
+            Err(AppError::ServiceUnavailable(message)) => {
+                assert!(message.contains("Asistentul AI nu este configurat"));
+            }
+            other => panic!("expected ServiceUnavailable, got {other:?}"),
+        }
     }
 }

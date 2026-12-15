@@ -41,6 +41,24 @@
     }
   },
   "settings": {
+    "ai": {
+      "title": "Response AI",
+      "subtitle": "Personal endpoint for the AI reply suggestions, stored per mailbox.",
+      "loading": "Loading AI settings...",
+      "url": {
+        "label": "Ollama URL",
+        "description": "OpenAI-compatible base URL used to generate the reply variants. Leave it at the server default unless this mailbox needs a different endpoint.",
+        "placeholder": "http://host:11434/v1",
+        "usingDefault": "Using the server default endpoint.",
+        "overridden": "Custom endpoint for this mailbox. Server default: {url}",
+        "invalid": "Enter a valid URL starting with http:// or https://."
+      },
+      "save": "Save",
+      "saving": "Saving...",
+      "saved": "AI settings saved.",
+      "saveFailed": "Failed to save: {message}",
+      "reset": "Use server default"
+    },
     "display": {
       "title": "Display",
       "subtitle": "Customize the appearance and layout of the app.",

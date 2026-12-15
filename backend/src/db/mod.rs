@@ -1,3 +1,4 @@
+pub mod ai_preferences;
 pub mod calendar;
 pub mod contact_groups;
 pub mod contacts;

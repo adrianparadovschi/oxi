@@ -1,4 +1,5 @@
 pub mod ai;
+pub mod ai_preferences;
 pub mod attachments;
 pub mod auth;
 pub mod calendar;
@@ -367,6 +368,10 @@ pub fn create_router(
             "/settings/display",
             get(display_preferences::get_display_preferences)
                 .put(display_preferences::update_display_preferences),
+        )
+        .route(
+            "/settings/ai",
+            get(ai_preferences::get_ai_settings).put(ai_preferences::update_ai_settings),
         )
         .route(
             "/settings/notifications",

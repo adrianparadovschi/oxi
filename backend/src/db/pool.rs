@@ -55,6 +55,7 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (19, include_str!("../../migrations/V019__known_addresses.sql")),
     (20, include_str!("../../migrations/V020__calendar_invitation_sequence.sql")),
     (21, include_str!("../../migrations/V021__messages_per_page.sql")),
+    (22, include_str!("../../migrations/V022__ai_preferences.sql")),
 ];
 
 /// Run any pending migrations based on SQLite's `user_version` PRAGMA.
