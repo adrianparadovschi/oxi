@@ -130,6 +130,123 @@ fn resolve_api_url(session: &SessionState, config: &AppConfig) -> Option<String>
         .map(str::to_string)
 }
 
+/// Maximum number of attempts to get a parseable AI response before giving up.
+/// A generation that leaks thinking text or gets cut mid-JSON is retried once:
+/// a second roll fixes it far more often than the user re-clicking the button.
+const AI_MAX_ATTEMPTS: usize = 2;
+
+/// One chat-completions call; returns the raw assistant content string.
+async fn fetch_ai_content(
+    client: &reqwest::Client,
+    api_url: &str,
+    api_key: Option<&str>,
+    body: &serde_json::Value,
+) -> Result<String, AppError> {
+    let mut request = client
+        .post(format!("{}/chat/completions", api_url.trim_end_matches('/')))
+        .json(body);
+    if let Some(key) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+        request = request.bearer_auth(key);
+    }
+
+    let response = request
+        .send()
+        .await
+        .map_err(|e| AppError::ServiceUnavailable(format!("AI request failed: {e}")))?;
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        tracing::warn!(error = %text, status = %status, "AI API returned an error");
+        return Err(AppError::ServiceUnavailable(format!(
+            "AI API a returnat o eroare ({status})"
+        )));
+    }
+
+    let data: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|e| AppError::InternalError(format!("Invalid AI response: {e}")))?;
+
+    Ok(data
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string())
+}
+
+/// A "reply" that is still raw JSON (or a markdown-fenced blob) is a parse
+/// failure, not a suggestion — the handler uses this to trigger the retry
+/// instead of showing JSON to the user.
+fn looks_like_raw_json(text: &str) -> bool {
+    let t = text.trim_start();
+    t.starts_with('{')
+        || (t.starts_with('[') && (t.contains("\":") || t.contains("\"]")))
+        || t.contains("\"replies\"")
+        || t.contains("```")
+}
+
+/// Salvages the fully closed reply strings from a JSON object that was cut
+/// mid-generation (`{"replies": ["unu", "doi", "tr` when max_tokens hit).
+/// The incomplete tail is dropped; escapes are unescaped minimally.
+fn recover_strings_from_truncated_json(raw: &str) -> Vec<String> {
+    const KEY: &str = "\"replies\"";
+    let Some(key_pos) = raw.find(KEY) else {
+        return vec![];
+    };
+    let after_key = &raw[key_pos + KEY.len()..];
+    let Some(open_rel) = after_key.find('[') else {
+        return vec![];
+    };
+    let chars: Vec<char> = after_key[open_rel + 1..].chars().collect();
+
+    let mut out: Vec<String> = vec![];
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == ']' {
+            break; // the array ended cleanly
+        }
+        if chars[i] != '"' {
+            i += 1; // skip to the next string start
+            continue;
+        }
+        i += 1; // consume the opening quote
+        let mut s = String::new();
+        let mut closed = false;
+        while i < chars.len() {
+            match chars[i] {
+                '\\' if i + 1 < chars.len() => {
+                    match chars[i + 1] {
+                        'n' => s.push('\n'),
+                        't' => s.push('\t'),
+                        'r' => s.push('\r'),
+                        c => s.push(c),
+                    }
+                    i += 2;
+                }
+                '"' => {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                c => {
+                    s.push(c);
+                    i += 1;
+                }
+            }
+        }
+        if closed && !s.trim().is_empty() {
+            out.push(s.trim().to_string());
+        } else {
+            break; // truncated mid-string: nothing more to salvage
+        }
+    }
+    out
+}
+
 /// Handler for `POST /api/ai/reply-suggestions`.
 ///
 /// Calls an OpenAI-compatible chat-completions endpoint — the URL configured
@@ -179,11 +296,16 @@ pub async fn reply_suggestions_handler(
         ],
         "temperature": 0.5,
         "stream": false,
-        "max_tokens": 2048,
+        "max_tokens": 4096,
         // Disable chain-of-thought so thinking models (e.g. Qwen3 on Ollama)
         // return the reply quickly instead of burning the token budget on
         // internal reasoning. Endpoints that don't know this field ignore it.
         "reasoning_effort": "none",
+        // Grammar-constrained decoding where supported (Ollama): the output
+        // is always structurally valid JSON, which kills most malformed
+        // responses before parsing. Endpoints that don't know this field
+        // ignore it.
+        "format": "json",
     });
 
     let client = reqwest::Client::builder()
@@ -191,50 +313,35 @@ pub async fn reply_suggestions_handler(
         .build()
         .map_err(|e| AppError::InternalError(format!("Failed to build HTTP client: {e}")))?;
 
-    let mut request = client
-        .post(format!("{}/chat/completions", api_url.trim_end_matches('/')))
-        .json(&body);
-    if let Some(key) = config
-        .ai_api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        request = request.bearer_auth(key);
+    let mut replies: Vec<String> = Vec::new();
+    for attempt in 1..=AI_MAX_ATTEMPTS {
+        match fetch_ai_content(&client, &api_url, config.ai_api_key.as_deref(), &body).await {
+            Ok(raw) => {
+                let parsed = parse_replies(&strip_thinking(&raw), STYLES.len());
+                let clean: Vec<String> = parsed
+                    .into_iter()
+                    .filter(|r| !looks_like_raw_json(r))
+                    .collect();
+                if !clean.is_empty() {
+                    replies = clean;
+                    break;
+                }
+                tracing::warn!(
+                    attempt,
+                    "AI output yielded no usable reply variants — retrying"
+                );
+            }
+            // Network/HTTP errors surface immediately; only unparseable
+            // generations are retried.
+            Err(e) => return Err(e),
+        }
     }
 
-    let response = request
-        .send()
-        .await
-        .map_err(|e| AppError::ServiceUnavailable(format!("AI request failed: {e}")))?;
-
-    if !response.status().is_success() {
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        tracing::warn!(error = %text, status = %status, "AI API returned an error");
-        return Err(AppError::ServiceUnavailable(format!(
-            "AI API a returnat o eroare ({status})"
-        )));
-    }
-
-    let data: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| AppError::InternalError(format!("Invalid AI response: {e}")))?;
-
-    let content = data
-        .get("choices")
-        .and_then(|c| c.get(0))
-        .and_then(|c| c.get("message"))
-        .and_then(|m| m.get("content"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-
-    let mut replies = parse_replies(&strip_thinking(content), STYLES.len());
     if replies.is_empty() {
-        return Err(AppError::ServiceUnavailable(
-            "Modelul nu a returnat niciun răspuns".to_string(),
-        ));
+        return Err(AppError::ServiceUnavailable(format!(
+            "Modelul nu a returnat variante lizibile de răspuns ({} tentări)",
+            AI_MAX_ATTEMPTS
+        )));
     }
 
     // Append the account holder's name as a separate last line to each variant.
@@ -384,8 +491,9 @@ fn split_on_blank_lines(text: &str) -> Vec<String> {
 /// all variants into a single string. We try, in order:
 /// 1. a JSON object with a `replies` (or any string-array) field;
 /// 2. a top-level JSON array of strings;
-/// 3. splitting on blank lines to recover merged variants;
-/// 4. finally, the whole text as a single reply.
+/// 3. salvaging the closed strings of a JSON object cut mid-generation;
+/// 4. splitting on blank lines to recover merged variants;
+/// 5. finally, the whole text as a single reply.
 /// Whichever yields at least `count` variants wins.
 fn parse_replies(raw: &str, count: usize) -> Vec<String> {
     let mut candidates = json_object_replies(raw);
@@ -396,6 +504,21 @@ fn parse_replies(raw: &str, count: usize) -> Vec<String> {
     // Already enough distinct variants? Use them.
     if candidates.len() >= count {
         return candidates.into_iter().take(count).collect();
+    }
+
+    // Complete but fewer variants than requested: keep them as they are —
+    // splitting them would shatter whole replies.
+    if candidates.len() >= 2 {
+        return candidates;
+    }
+
+    // No complete JSON: the generation may have been cut mid-object by
+    // max_tokens — salvage the closed strings before anything else.
+    if candidates.is_empty() {
+        let salvaged = recover_strings_from_truncated_json(raw);
+        if !salvaged.is_empty() {
+            return salvaged;
+        }
     }
 
     // Otherwise the model likely merged the variants; try to split them back out.
@@ -420,13 +543,19 @@ fn parse_replies(raw: &str, count: usize) -> Vec<String> {
     recovered
 }
 
-/// Strips `` … `` thinking blocks that some models emit.
+/// Strips `` … `` thinking blocks that some models emit. An UNCLOSED
+/// `<think>` means the generation was truncated mid-reasoning — everything
+/// from that tag on is incomplete and gets dropped with it.
 fn strip_thinking(text: &str) -> String {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| {
         regex::Regex::new(r"(?s)<think>.*?</think>").expect("valid thinking regex")
     });
-    re.replace_all(text, "").trim().to_string()
+    let stripped = re.replace_all(text, "");
+    if let Some(pos) = stripped.find("<think>") {
+        return stripped[..pos].trim().to_string();
+    }
+    stripped.trim().to_string()
 }
 
 #[cfg(test)]
@@ -516,74 +645,93 @@ mod tests {
         assert!(!auto.contains("engleză"));
     }
 
-    /// Starts a minimal mock OpenAI-compatible server that returns a fixed
-    /// chat-completions response wrapping `replies`. Returns the base URL.
-    fn spawn_mock_ai_server(replies: &[&str]) -> String {
+    /// Starts a minimal mock OpenAI-compatible server that serves the given
+    /// raw assistant `content` strings — one per request, repeating the last
+    /// when the sequence is exhausted. Returns the base URL.
+    fn spawn_mock_ai_server_contents(contents: Vec<String>) -> String {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
         let port = listener.local_addr().expect("local addr").port();
 
+        std::thread::spawn(move || {
+            let mut index = 0;
+            for accepted in listener.incoming() {
+                let Ok(mut stream) = accepted else {
+                    continue;
+                };
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+
+                // Read until the end of the request headers.
+                let header_end = loop {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break 0,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                };
+                if header_end == 0 && buf.is_empty() {
+                    continue;
+                }
+
+                // Parse Content-Length and make sure the whole body is buffered.
+                let headers =
+                    String::from_utf8_lossy(&buf[..header_end.min(buf.len())]).to_string();
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        if name.trim().eq_ignore_ascii_case("content-length") {
+                            value.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_length {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+
+                // Reply with the next canned chat-completions payload.
+                let content = contents
+                    .get(index.min(contents.len().saturating_sub(1)))
+                    .cloned()
+                    .unwrap_or_default();
+                index += 1;
+                let chat_response = serde_json::json!({
+                    "choices": [ { "message": { "role": "assistant", "content": content } } ]
+                })
+                .to_string();
+
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    chat_response.len(),
+                    chat_response
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        format!("http://127.0.0.1:{port}/v1")
+    }
+
+    /// Starts a minimal mock OpenAI-compatible server that returns a fixed
+    /// chat-completions response wrapping `replies`. Returns the base URL.
+    fn spawn_mock_ai_server(replies: &[&str]) -> String {
         let replies_json: Vec<serde_json::Value> = replies
             .iter()
             .map(|r| serde_json::Value::String(r.to_string()))
             .collect();
         let content = serde_json::json!({ "replies": replies_json }).to_string();
-        let chat_response = serde_json::json!({
-            "choices": [ { "message": { "role": "assistant", "content": content } } ]
-        })
-        .to_string();
-
-        std::thread::spawn(move || {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
-            };
-            let mut buf: Vec<u8> = Vec::new();
-            let mut chunk = [0u8; 4096];
-
-            // Read until the end of the request headers.
-            let header_end = loop {
-                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break pos + 4;
-                }
-                match stream.read(&mut chunk) {
-                    Ok(0) | Err(_) => return,
-                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                }
-            };
-
-            // Parse Content-Length and make sure the whole body is buffered.
-            let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
-            let content_length = headers
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    if name.trim().eq_ignore_ascii_case("content-length") {
-                        value.trim().parse::<usize>().ok()
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or(0);
-            while buf.len() < header_end + content_length {
-                match stream.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                }
-            }
-
-            // Reply with the canned chat-completions payload.
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                chat_response.len(),
-                chat_response
-            );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.flush();
-        });
-
-        format!("http://127.0.0.1:{port}/v1")
+        spawn_mock_ai_server_contents(vec![content])
     }
 
     fn test_config(data_dir: &str, ai_api_url: Option<String>) -> Arc<AppConfig> {
@@ -737,6 +885,98 @@ mod tests {
         match result {
             Err(AppError::ServiceUnavailable(message)) => {
                 assert!(message.contains("Asistentul AI nu este configurat"));
+            }
+            other => panic!("expected ServiceUnavailable, got {other:?}"),
+        }
+    }
+
+    // ---------------------------------------------------- robustness fixes --
+
+    #[test]
+    fn parse_replies_salvages_truncated_json() {
+        // max_tokens cut the generation mid-object: keep the closed variants.
+        let raw = r#"{"replies": ["Bună, mulțumesc pentru mesaj.", "Vă confirm și eu.", "Final trunch"#;
+        let replies = parse_replies(raw, 3);
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0], "Bună, mulțumesc pentru mesaj.");
+        assert_eq!(replies[1], "Vă confirm și eu.");
+    }
+
+    #[test]
+    fn recover_strings_unescapes_minimally() {
+        let raw = r#"{"replies": ["el a zis \"da\"", "a"#;
+        let replies = recover_strings_from_truncated_json(raw);
+        assert_eq!(replies, vec!["el a zis \"da\"".to_string()]);
+    }
+
+    #[test]
+    fn parse_replies_keeps_few_complete_variants() {
+        // Two whole variants (fewer than requested) must NOT be split apart.
+        let raw = r#"{"replies": ["Varianta unu", "Varianta doi"]}"#;
+        let replies = parse_replies(raw, 3);
+        assert_eq!(
+            replies,
+            vec!["Varianta unu".to_string(), "Varianta doi".to_string()]
+        );
+    }
+
+    #[test]
+    fn strip_thinking_drops_unclosed_tail() {
+        // Truncated mid-reasoning: nothing usable remains.
+        assert_eq!(strip_thinking("<think>gândesc fără sfârșit"), "");
+        // Closed blocks removed, unclosed tail dropped.
+        assert_eq!(strip_thinking("Text ok<think>gândesc..."), "Text ok");
+    }
+
+    #[test]
+    fn looks_like_raw_json_guard() {
+        assert!(looks_like_raw_json(r#"{"replies": ["a"]}"#));
+        assert!(looks_like_raw_json(r#"["a", "b"]"#));
+        assert!(looks_like_raw_json("```json\n{}\n```"));
+        // Prose that merely starts with a bracket is a real reply.
+        assert!(!looks_like_raw_json("[Bine] am primit propunerea."));
+        assert!(!looks_like_raw_json("Bună, mulțumesc pentru propunere!"));
+    }
+
+    #[tokio::test]
+    async fn handler_retries_unparseable_generation() {
+        // First response: truncated thinking (nothing usable after strip);
+        // second: proper JSON with three variants. One button click suffices.
+        let url = spawn_mock_ai_server_contents(vec![
+            "<think>hm, ar trebui să răspund...".to_string(),
+            serde_json::json!({"replies": ["Bun", "Bine", "Excelent"]}).to_string(),
+        ]);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = test_config(tmp.path().to_str().unwrap(), Some(url));
+
+        let result = reply_suggestions_handler(
+            Extension(test_session()),
+            Extension(config),
+            Json(test_request()),
+        )
+        .await;
+        let response = result.expect("the retry should yield clean suggestions");
+        let suggestions = &response.0.suggestions;
+        assert_eq!(suggestions.len(), 3);
+        assert_eq!(suggestions[0].text, "Bun\n\nIoan Pop");
+    }
+
+    #[tokio::test]
+    async fn handler_errors_when_both_attempts_are_garbage() {
+        // The mock repeats the last content: both attempts leak thinking only.
+        let url = spawn_mock_ai_server_contents(vec!["<think>doar gândire".to_string()]);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = test_config(tmp.path().to_str().unwrap(), Some(url));
+
+        let result = reply_suggestions_handler(
+            Extension(test_session()),
+            Extension(config),
+            Json(test_request()),
+        )
+        .await;
+        match result {
+            Err(AppError::ServiceUnavailable(message)) => {
+                assert!(message.contains("lizibile"));
             }
             other => panic!("expected ServiceUnavailable, got {other:?}"),
         }
