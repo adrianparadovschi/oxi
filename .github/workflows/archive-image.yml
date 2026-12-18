@@ -1,0 +1,59 @@
+name: Archive image build
+
+# Construiește imaginea Docker dintr-un ref oarecare (branch/sha/tag) și o publică
+# pe GHCR — pentru arhivare/instalări pe servere noi. FLUX SEPARAT de cd-docker.yml
+# (care cere secrete DockerHub și e legat de release-ul pe main).
+#
+# Utilizare: Actions → "Archive image build" → Run workflow
+#   ref: sha/branch/tag de construit (ex: 03f24dd sau feat/ai-reply-assistant)
+#   tag: eticheta imaginii pe GHCR (ex: archive-03f24dd)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Ref git de construit (sha / branch / tag)"
+        required: true
+        default: "feat/ai-reply-assistant"
+      tag:
+        description: "Tag imagine pe GHCR (ex: archive-03f24dd)"
+        required: true
+        default: "archive"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/oxi:${{ inputs.tag }}
+          cache-from: type=gha,scope=oxi-archive
+          cache-to: type=gha,mode=max,scope=oxi-archive
+
+      - name: Image digest
+        run: |
+          echo "## Imagine publicată" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`\`\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "ghcr.io/${{ github.repository_owner }}/oxi:${{ inputs.tag }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "ref: ${{ inputs.ref }} → $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`\`\`" >> "$GITHUB_STEP_SUMMARY"
